@@ -39,8 +39,10 @@ class CycleWorkflow:
     def validate_review(self, review: DoctorReview) -> None:
         if self.stage != "awaiting_approval":
             raise ValueError(f"Cannot accept a review: cycle is in '{self.stage}', not awaiting approval")
+        if self.review is not None:
+            raise ValueError("This cycle has already been reviewed")
         if self.red_flags and review.decision == "approve" and not review.note.strip():
-            raise ValueError(f"Approval requires a note because of red flags: {self.red_flags}")
+            raise ValueError(f"Approval requires a note because of red flags: {'; '.join(self.red_flags)}")
 
     @workflow.query
     def get_status(self) -> dict:

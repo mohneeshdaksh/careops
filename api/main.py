@@ -94,6 +94,17 @@ async def submit_doctor_review(patient_id: str, review: DoctorReview, request: R
     except WorkflowUpdateFailedError as e:
         raise HTTPException(
             status_code=409,
-            detail=str(e.cause)
+            detail=e.cause.message
         )
     return {"workflow_id": f"cycle-{patient_id}", "status": "doctor review received"}
+
+
+@app.get("/reviews/pending")
+async def list_pending_reviews(request: Request):
+    client = request.app.state.temporal
+    pending = []
+    async for wf in client.list_workflows("WorkflowType = 'CycleWorkflow' AND ExecutionStatus = 'Running'"):
+        status = await client.get_workflow_handle(wf.id).query(CycleWorkflow.get_status)
+        if status["stage"] == "awaiting_approval" and status["review"] is None:
+            pending.append({"patient_id": wf.id.removeprefix("cycle-"), "status": status})
+    return pending
