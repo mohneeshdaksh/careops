@@ -4,6 +4,8 @@
 
 CareOps runs long, crash-safe clinical workflows. Lab results arrive as events. AI summarizes them, deterministic rules check them for red flags, and **a clinician approves before the workflow moves on**.
 
+![Doctor review queue showing a flagged cycle with red flags, lab results, AI summary and the approve/reject form](docs/review-queue.png)
+
 ## Why
 
 Clinics run a lot of multi-day workflows by hand: tracking where each patient is in a cycle, chasing lab results, summarizing them for the doctor, and making sure nothing is missed. These workflows wait days for events, must survive restarts, and include steps that need a human decision.
@@ -36,6 +38,7 @@ CareOps automates the busywork and keeps the clinical decision with a human:
                   └──────────────┘
 
   Red-flag rules run inside the workflow itself (pure, deterministic Python).
+  Doctors use a Streamlit review queue, which talks only to the FastAPI endpoints.
 ```
 
 **IVF cycle stages:** `baseline → stimulation → monitoring → trigger → retrieval`
@@ -45,10 +48,11 @@ CareOps automates the busywork and keeps the clinical decision with a human:
 1. A coordinator starts a cycle (`POST /cycles`). This starts a Temporal `CycleWorkflow` with ID `cycle-{patient_id}`.
 2. The workflow moves through the stages on durable timers.
 3. At `monitoring`, it waits until a lab result arrives (`POST /cycles/{id}/labs`). The API delivers it as a Temporal **signal**.
-4. **Red-flag rules** check the labs (for example, very high estradiol). They're hard-coded thresholds, not AI.
+4. **Red-flag rules** check the labs (for example, very high estradiol). They're hard-coded thresholds, not AI, and they run again every time a new lab arrives.
 5. A Temporal **activity** asks Claude for a structured summary, validated against a Pydantic model. Retries are capped, and auth or bad-request errors aren't retried.
-6. The workflow pauses at `awaiting_approval`. The doctor approves or rejects through a Temporal **Update** (`POST /cycles/{id}/review`). A validator rejects the review if:
-   - the cycle isn't awaiting approval yet, or
+6. The workflow pauses at `awaiting_approval` and appears in the doctor's review queue (`GET /reviews/pending`). The doctor approves or rejects through a Temporal **Update** (`POST /cycles/{id}/review`). A validator rejects the review if:
+   - the cycle isn't awaiting approval yet,
+   - it has already been reviewed, or
    - there are red flags and the approval has no note.
 7. If approved, the cycle continues to retrieval. If rejected, it's cancelled.
 8. Every step above is written to a PostgreSQL **audit log** by a Temporal activity. If the database is down, the workflow waits and retries, so nothing happens without a record.
@@ -65,6 +69,8 @@ You can read the current state at any time (`GET /cycles/{id}`) through a Tempor
 - [x] Deterministic red-flag rules with unit tests. A value in an unexpected unit is flagged as "could not check", not passed silently.
 - [x] Doctor review (HITL) as a Temporal Update with validation. Early or invalid reviews are rejected with `409`.
 - [x] Approving a flagged cycle requires a written note.
+- [x] **Streamlit review queue:** doctors see who is waiting, with red flags, labs and the AI summary, and approve or reject. The rules stay in the workflow, so the page can't bypass them.
+- [x] Red flags are re-checked on every new lab, so a late result can't be approved unflagged.
 - [x] Langfuse tracing on the summary step: prompt, structured output, latency, tokens and cost per call.
 - [x] PostgreSQL audit log: every stage, lab, red-flag check, AI summary, doctor decision (with reviewer and note) and outcome, written by a Temporal activity with parameterized SQL.
 - [x] Crash recovery: kill the worker mid-cycle, restart it, and the cycle resumes where it stopped.
@@ -86,7 +92,7 @@ cycle_completed   | system      | {}
 
 - **The system never decides doses or anything medical.** It tracks, summarizes and asks the doctor.
 - **Red-flag rules are deterministic** and run independently of the LLM, so a wrong summary can't hide a flag.
-- **The LLM only does language work.** Scheduling, state and timers are plain code.
+- **The LLM only does language work.** Scheduling, state and timers are plain code. Its prompt tells it to restate values, not interpret them.
 - **Minimum necessary data in prompts:** the LLM sees lab values, not patient identifiers.
 - **Synthetic data only.** No real PHI. Thresholds in `red_flags.py` are illustrative, not clinical guidance.
 - Secrets live in environment variables (`.env`, never committed).
@@ -97,6 +103,7 @@ cycle_completed   | system      | {}
 |---|---|
 | Workflow engine | Temporal (Python SDK) |
 | API | FastAPI |
+| Review UI | Streamlit |
 | LLM | Claude API (`anthropic` SDK), structured output via Pydantic |
 | Tracing | Langfuse |
 | Database | PostgreSQL 17 (Docker), `psycopg` 3 (async), JSONB |
@@ -107,6 +114,7 @@ cycle_completed   | system      | {}
 
 ```
 api/main.py                 REST endpoints (start, labs webhook, status, review)
+ui/review_queue.py          Streamlit review queue for doctors
 worker.py                   Temporal worker (runs workflows and activities)
 pathways/ivf/workflows.py   CycleWorkflow: stages, timers, signal, query, update
 pathways/ivf/activities.py  Claude lab-summary activity
@@ -155,6 +163,9 @@ python worker.py
 
 # 6. Start the API (terminal 3). Docs: http://localhost:8000/docs
 python -m uvicorn api.main:app --reload
+
+# 7. Start the review queue (terminal 4). Opens http://localhost:8501
+python -m streamlit run ui/review_queue.py
 ```
 
 ### Try a cycle
@@ -202,9 +213,12 @@ python -m pytest
 
 ## Known limitations
 
-- Red flags are checked once, when the first lab arrives. A lab that arrives during the AI summary isn't re-checked or summarized yet.
+- A lab that arrives after the AI summary starts is checked for red flags and shown to the doctor, but isn't added to the summary or the audit log yet.
+- A lab that arrives after approval is checked and shown in the status, but doesn't alert the doctor or pause the cycle yet.
+- With only a few labs, the AI summary mostly restates the table. It should become more useful with trends across visits (see roadmap).
+- The summary prompt has no automated evals yet.
 - The Temporal dev server keeps history in memory. Restarting it loses all cycles.
-- No authentication or role-based access on the API yet.
+- No authentication or role-based access yet. The reviewer's name is typed in, not verified.
 - Blocked review attempts (e.g. approving a flagged cycle without a note) are rejected but not yet written to the audit log.
 - The audit log is append-only by convention; the database doesn't yet enforce it (e.g. by revoking `UPDATE`/`DELETE`).
 - Each audit write opens a new database connection. A connection pool would be needed at higher volume.
@@ -216,7 +230,7 @@ python -m pytest
 - Synthetic patients via Synthea and FHIR resources (HAPI FHIR sandbox as mock EHR)
 - LangGraph agent for lab triage inside one activity
 - RAG over patient-education docs for drafting patient messages
-- Streamlit review queue for doctors
+- Lab trends across visits: changes calculated in code, described by the LLM
 - DeepEval suite: summary accuracy, hallucination, red-flag recall
 
 ## License
