@@ -28,6 +28,7 @@ class CycleWorkflow:
     @workflow.signal
     def add_lab_result(self, lab: LabResult) -> None:
         self.labs.append(lab)
+        self.red_flags = check_red_flags(self.labs)
 
     @workflow.update
     def submit_review(self, review: DoctorReview) -> str:
