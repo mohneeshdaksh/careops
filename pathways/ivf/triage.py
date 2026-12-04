@@ -3,6 +3,8 @@ from typing import Annotated, TypedDict
 
 from anthropic import AsyncAnthropic
 from langgraph.graph import END, START, StateGraph
+from langfuse import get_client
+from temporalio import activity
 
 from pathways.ivf.activities import MODEL
 from pathways.ivf.models import LabResult
@@ -85,16 +87,20 @@ graph.add_edge("run_tools", "ask_claude")
 triage_agent = graph.compile()
 
 
-async def triage_labs(labs: list[LabResult]) -> dict:
+@activity.defn
+async def triage_labs(labs: list[LabResult]) -> str:
     tests = ", ".join(sorted({lab.test_name.lower() for lab in labs}))
     question = {"role": "user", "content": f"Write a triage note. Tests on file: {tests}"}
-    state = await triage_agent.ainvoke(
-        {"labs": labs, "messages": [question]},
-        {"recursion_limit": 10},
-    )
-    if state["stop_reason"] != "end_turn":
-        raise ValueError(f"Triage did not finish (stop_reason: {state['stop_reason']})")
 
-    note = "".join(block.text for block in state["messages"][-1]["content"] if block.type == "text")
-    priority = "urgent" if check_red_flags(labs) else "routine"
-    return {"priority": priority, "note": note}
+    with get_client().start_as_current_observation(as_type="span", name="triage-labs") as span:
+        span.update(input=question["content"])
+        state = await triage_agent.ainvoke(
+            {"labs": labs, "messages": [question]},
+            {"recursion_limit": 10},
+        )
+        note = "".join(block.text for block in state["messages"][-1]["content"] if block.type == "text")
+        span.update(output=note, metadata={"stop_reason": state["stop_reason"]})
+
+    if state["stop_reason"] != "end_turn" or not note:
+        raise ValueError(f"Triage did not finish (stop_reason: {state['stop_reason']})")
+    return note

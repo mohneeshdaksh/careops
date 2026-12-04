@@ -9,11 +9,21 @@ with workflow.unsafe.imports_passed_through():
     from pathways.ivf.activities import summarize_labs
     from pathways.ivf.models import LabResult, DoctorReview, LabSummary
     from pathways.ivf.red_flags import check_red_flags
+    from pathways.ivf.triage import triage_labs
     from engine.audit import AuditEvent, record_audit_event
 
 
 STAGES = ["baseline", "stimulation", "monitoring", "trigger", "retrieval"]
 
+LLM_RETRY = RetryPolicy(
+    maximum_attempts=3,
+    non_retryable_error_types=[
+        "AuthenticationError",
+        "PermissionDeniedError",
+        "BadRequestError",
+        "GraphRecursionError",
+    ],
+)
 
 @workflow.defn
 class CycleWorkflow:
@@ -24,6 +34,7 @@ class CycleWorkflow:
         self.summary: LabSummary | None = None
         self.summary_failed = False
         self.red_flags: list[str] = []
+        self.triage_note: str | None = None
 
     @workflow.signal
     def add_lab_result(self, lab: LabResult) -> None:
@@ -53,6 +64,8 @@ class CycleWorkflow:
             "summary": self.summary,
             "summary_failed": self.summary_failed,
             "red_flags": self.red_flags,
+            "triage_note": self.triage_note,
+            "priority": "urgent" if self.red_flags else "routine",
         }
 
     async def audit(self, event_type: str, actor: str, details: dict | None = None) -> None:
@@ -78,14 +91,7 @@ class CycleWorkflow:
                         summarize_labs,
                         self.labs,
                         start_to_close_timeout=timedelta(seconds=60),
-                        retry_policy=RetryPolicy(
-                            maximum_attempts=3,
-                            non_retryable_error_types=[
-                                "AuthenticationError",
-                                "PermissionDeniedError",
-                                "BadRequestError",
-                            ],
-                        ),
+                        retry_policy=LLM_RETRY,
                     )
                 except ActivityError:
                     self.summary = None
@@ -94,6 +100,16 @@ class CycleWorkflow:
                     await self.audit("summary_created", "ai", self.summary.model_dump())
                 else:
                     await self.audit("summary_failed", "ai")
+                try:
+                    self.triage_note = await workflow.execute_activity(
+                        triage_labs,
+                        self.labs,
+                        start_to_close_timeout=timedelta(seconds=120),
+                        retry_policy=LLM_RETRY,
+                    )
+                    await self.audit("triage_created", "ai", {"note": self.triage_note})
+                except ActivityError:
+                    await self.audit("triage_failed", "ai")
                 self.stage = "awaiting_approval"
                 await workflow.wait_condition(lambda: self.review is not None)
                 await self.audit("review_submitted", self.review.reviewer, {"decision": self.review.decision, "note": self.review.note})
