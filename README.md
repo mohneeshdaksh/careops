@@ -1,6 +1,5 @@
 # CareOps — Clinical Workflow Orchestrator
 
-> **Status: in progress.** First use case: IVF stimulation cycles. Synthetic data only.
 
 CareOps runs long, crash-safe clinical workflows. Lab results arrive as events. Deterministic rules check them for red flags and set the priority, an AI agent drafts a triage note, and **a clinician approves before the workflow moves on**.
 
